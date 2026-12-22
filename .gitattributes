@@ -5,4 +5,9 @@
 /gradlew        text eol=lf
 *.bat           text eol=crlf
 
+# CI/CD 配置统一使用 LF，避免在 Windows 上编辑后影响 Linux 容器构建
+Dockerfile      text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+
 src/main/resources/static/resources/css/petclinic.css linguist-generated=true
