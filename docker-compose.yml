@@ -1,0 +1,39 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${PETCLINIC_IMAGE:-spring-petclinic}:${IMAGE_TAG:-local}
+    container_name: petclinic
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-default}
+    restart: unless-stopped
+
+  # 以下数据库服务默认不启动，按需通过 profile 启用：
+  #   docker compose --profile mysql up -d
+  #   docker compose --profile postgres up -d
+  mysql:
+    profiles: ["mysql"]
+    image: mysql:26.10
+    ports:
+      - "3306:3306"
+    environment:
+      - MYSQL_ROOT_PASSWORD=
+      - MYSQL_ALLOW_EMPTY_PASSWORD=true
+      - MYSQL_USER=petclinic
+      - MYSQL_PASSWORD=petclinic
+      - MYSQL_DATABASE=petclinic
+    volumes:
+      - "./conf.d:/etc/mysql/conf.d:ro"
+
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:19.0
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_PASSWORD=petclinic
+      - POSTGRES_USER=petclinic
+      - POSTGRES_DB=petclinic

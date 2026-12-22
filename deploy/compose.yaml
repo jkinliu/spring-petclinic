@@ -1,0 +1,13 @@
+# 服务器部署用 Compose 文件
+# 由 GitHub Actions 的 deploy job 通过环境变量传入：
+#   PETCLINIC_IMAGE=ghcr.io/<owner>/<repo>
+#   IMAGE_TAG=sha-<commit-sha>
+services:
+  app:
+    image: ${PETCLINIC_IMAGE:?请在部署环境中设置 PETCLINIC_IMAGE}:${IMAGE_TAG:-latest}
+    container_name: petclinic
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-default}

@@ -1,0 +1,169 @@
+name: CD
+
+# 触发时机：
+# 1. push 到 main：复用 CI 结果 -> 构建并推送 GHCR 镜像（main / latest / sha-xxx）
+# 2. 推送版本标签 v1.2.3：复用 CI 结果 -> 构建并推送 GHCR 镜像（1.2.3 / 1.2 / v1.2.3 / sha-xxx）
+# 3. 手动触发：可选择同时部署到服务器（需先配置 Secrets）
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*.*.*' ]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: '是否部署到生产服务器（需先配置 DEPLOY_* 与 GHCR_PULL_* Secrets）'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: 复用 CI 流水线
+    uses: ./.github/workflows/ci.yml
+
+  docker:
+    name: 构建并推送镜像到 GHCR
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      # Docker 镜像名必须全小写，这里统一转成小写后写入环境变量
+      - name: 生成小写镜像名
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成镜像标签与 OCI 元数据
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.title=spring-petclinic
+            org.opencontainers.image.description=Spring PetClinic CI/CD practice image
+
+      - name: 构建并推送镜像
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 演练阶段只输出扫描结果、不阻断发布；熟悉后可将 exit-code 改为 '1' 作为发布门禁
+      - name: 镜像漏洞扫描（Trivy）
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: 写入运行摘要
+        run: |
+          {
+            echo "### 镜像已推送到 GHCR"
+            echo ""
+            echo "- 镜像：\`${{ env.IMAGE_NAME }}\`"
+            echo "- Digest：\`${{ steps.build.outputs.digest }}\`"
+            echo "- 标签："
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-image:
+    name: 拉取 GHCR 镜像并冒烟验证
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: 生成小写镜像名
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 拉取镜像并验证健康检查
+        run: |
+          set -euo pipefail
+          IMAGE="${IMAGE_NAME}:sha-${GITHUB_SHA}"
+          echo "拉取镜像: ${IMAGE}"
+          docker pull "${IMAGE}"
+          docker run -d --name petclinic-verify -p 8080:8080 "${IMAGE}"
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/actuator/health | grep -q '"status":"UP"'; then
+              echo "GHCR 镜像启动成功，健康检查通过"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "镜像启动失败，输出容器日志："
+          docker logs petclinic-verify
+          exit 1
+
+  deploy:
+    name: 部署到服务器（SSH + Docker Compose）
+    needs: [ docker, verify-image ]
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: 生成小写镜像名
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: 通过 SSH 拉取最新镜像并重启服务
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -e
+            cd "${{ secrets.DEPLOY_PATH }}"
+            echo "${{ secrets.GHCR_PULL_TOKEN }}" | docker login ghcr.io -u "${{ secrets.GHCR_PULL_USER }}" --password-stdin
+            export PETCLINIC_IMAGE="${{ env.IMAGE_NAME }}"
+            export IMAGE_TAG="sha-${{ github.sha }}"
+            docker compose pull app
+            docker compose up -d --remove-orphans
+            docker image prune -f
+            docker logout ghcr.io
+            docker compose ps

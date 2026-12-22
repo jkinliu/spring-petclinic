@@ -1,0 +1,99 @@
+name: CI
+
+# 触发时机：
+# 1. 向 main 分支提 PR 时执行（质量门禁）
+# 2. 被 CD 工作流通过 workflow_call 复用
+# 3. 支持在 Actions 页面手动触发
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支的重复运行自动取消旧的，节省资源
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 质量校验、测试与打包
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      # verify 阶段会自动执行：spring-javaformat 格式校验、nohttp Checkstyle、
+      # 单元测试与集成测试、JaCoCo 覆盖率报告、Spring Boot 可执行 JAR 打包
+      - name: Maven 校验、测试与打包
+        run: ./mvnw -B -ntp verify
+
+      - name: 上传可执行 JAR
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: petclinic-jar
+          path: target/spring-petclinic-*.jar
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 上传测试与覆盖率报告
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  docker-smoke-test:
+    name: 构建镜像并冒烟测试
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: 构建镜像（仅本地加载，不推送）
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          load: true
+          tags: spring-petclinic:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 启动容器并等待健康检查通过
+        run: |
+          set -euo pipefail
+          docker run -d --name petclinic-ci -p 8080:8080 spring-petclinic:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/actuator/health | grep -q '"status":"UP"'; then
+              echo "应用健康检查通过（第 ${i} 次探测）"
+              curl -fsS -o /dev/null -w "首页 HTTP 状态码: %{http_code}\n" http://localhost:8080/
+              exit 0
+            fi
+            echo "等待应用启动 (${i}/30)..."
+            sleep 2
+          done
+          echo "应用未在预期时间内就绪，输出容器日志："
+          docker logs petclinic-ci
+          exit 1
+
+      - name: 输出容器日志（失败排查）
+        if: failure()
+        run: docker logs petclinic-ci || true
