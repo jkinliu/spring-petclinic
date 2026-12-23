@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/root/.m2 \
     mvn -B -ntp -DskipTests package
 
 # ---------- 运行阶段 ----------
-FROM eclipse-temurin:17-jre-alpine
+FROM eclipse-temurin:25-jre-alpine
 
 # 使用非 root 用户运行应用
 RUN addgroup -S app && adduser -S app -G app
