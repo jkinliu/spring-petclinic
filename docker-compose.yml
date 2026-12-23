@@ -37,3 +37,9 @@ services:
       - POSTGRES_PASSWORD=petclinic
       - POSTGRES_USER=petclinic
       - POSTGRES_DB=petclinic
+    healthcheck:
+      # 通过 TCP 探测，确保 PostgreSQL 完成初始化并真正接受连接后再算 healthy
+      test: ["CMD-SHELL", "pg_isready -h localhost -U petclinic -d petclinic"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
